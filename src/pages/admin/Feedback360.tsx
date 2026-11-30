@@ -17,6 +17,7 @@ import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { StatCard } from "@/components/StatCard";
 import { use360, type Evaluatee } from "@/lib/use360";
 import { scoreColor, truncate } from "@/lib/climate";
+import { baixarArquivo, zipSemCompressao } from "@/lib/zip";
 
 interface ContextType { company: { id: string; name: string } }
 
@@ -50,8 +51,12 @@ export default function Feedback360() {
     return Math.round(avg * 100) / 100;
   }, [r.evaluatees]);
 
-  /** Gera o PDF de uma pessoa, ou de todas em sequência. */
-  const exportPdf = async (only?: Evaluatee) => {
+  /**
+   * Gera o PDF de uma pessoa, ou um ZIP com o de todas. Vários downloads
+   * disparados de uma vez eram bloqueados pelo navegador (só o primeiro
+   * chegava), então "todos" vai num arquivo só. Falha aparece na tela.
+   */
+  const exportPdf = (only?: Evaluatee) => {
     if (!r.survey) return;
     setExporting(true);
     try {
@@ -64,10 +69,27 @@ export default function Feedback360() {
         });
         return;
       }
-      for (const person of list) buildPdf(person, r, scale).save(fileName(person.name));
+      if (only) {
+        baixarArquivo(buildPdf(only, r, scale).output("blob"), fileName(only.name));
+        toast({ title: "PDF gerado", description: `${only.name}: confira a pasta de downloads.` });
+        return;
+      }
+      const arquivos = list.map((person) => ({
+        nome: fileName(person.name),
+        dados: new Uint8Array(buildPdf(person, r, scale).output("arraybuffer")),
+      }));
+      const zip = zipSemCompressao(arquivos);
+      baixarArquivo(new Blob([zip], { type: "application/zip" }), zipName(r.company?.name, r.survey?.wave_label));
       toast({
-        title: list.length === 1 ? "PDF gerado" : `${list.length} PDFs gerados`,
-        description: "Um arquivo por pessoa avaliada.",
+        title: `${list.length} PDFs gerados`,
+        description: "Um arquivo .zip com um PDF por pessoa avaliada.",
+      });
+    } catch (e) {
+      console.error("Avaliação 360: falha ao gerar o PDF", e);
+      toast({
+        title: "Não foi possível gerar o PDF",
+        description: e instanceof Error ? e.message : String(e),
+        variant: "destructive",
       });
     } finally {
       setExporting(false);
@@ -115,7 +137,7 @@ export default function Feedback360() {
         actions={
           <Button className="h-9 rounded-xl" onClick={() => exportPdf()} disabled={exporting || done === 0}>
             <Download className="mr-2 h-4 w-4" />
-            {exporting ? "Gerando…" : "Baixar todos os PDFs"}
+            {exporting ? "Gerando…" : "Baixar todos os PDFs (.zip)"}
           </Button>
         }
       />
@@ -323,8 +345,14 @@ function GapBadge({ gap }: { gap: number | null }) {
   );
 }
 
+const slug = (t: string) => t.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+
 function fileName(name: string): string {
-  return `360-${name.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-")}.pdf`;
+  return `360-${slug(name)}.pdf`;
+}
+
+function zipName(company?: string | null, wave?: string | null): string {
+  return `360-${[company, wave].filter(Boolean).map((t) => slug(t!)).join("-") || "avaliacao"}.zip`;
 }
 
 /**
