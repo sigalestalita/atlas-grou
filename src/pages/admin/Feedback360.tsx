@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useOutletContext, useParams } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -12,12 +12,12 @@ import {
   AlertTriangle, ChevronRight, Download, Eye, FileDown, MoveDown, MoveUp,
   Users, UsersRound,
 } from "lucide-react";
-import jsPDF from "jspdf";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { StatCard } from "@/components/StatCard";
 import { use360, type Evaluatee } from "@/lib/use360";
 import { scoreColor, truncate } from "@/lib/climate";
 import { baixarArquivo, zipSemCompressao } from "@/lib/zip";
+import { carregarRecursos, montarRelatorio360, type Recursos } from "@/lib/relatorio360";
 
 interface ContextType { company: { id: string; name: string } }
 
@@ -51,13 +51,21 @@ export default function Feedback360() {
     return Math.round(avg * 100) / 100;
   }, [r.evaluatees]);
 
+  // Fonte e logo do relatório começam a carregar com a tela: na hora do clique
+  // o PDF sai direto (o download precisa sair perto do clique).
+  const recursos = useRef<Promise<Recursos> | null>(null);
+  useEffect(() => {
+    if (r.company) recursos.current = carregarRecursos(r.company.logo_url);
+  }, [r.company]);
+
   /**
    * Gera o PDF de uma pessoa, ou um ZIP com o de todas. Vários downloads
    * disparados de uma vez eram bloqueados pelo navegador (só o primeiro
    * chegava), então "todos" vai num arquivo só. Falha aparece na tela.
    */
-  const exportPdf = (only?: Evaluatee) => {
+  const exportPdf = async (only?: Evaluatee) => {
     if (!r.survey) return;
+    const survey = r.survey;
     setExporting(true);
     try {
       const list = only ? [only] : r.evaluatees.filter((e) => e.peers >= MIN_PEERS);
@@ -69,14 +77,17 @@ export default function Feedback360() {
         });
         return;
       }
+      const rec = await (recursos.current ??= carregarRecursos(r.company?.logo_url));
+      const relatorio = (pessoa: Evaluatee) =>
+        montarRelatorio360({ pessoa, survey, company: r.company, mediaGrupo: overall, recursos: rec });
       if (only) {
-        baixarArquivo(buildPdf(only, r, scale).output("blob"), fileName(only.name));
+        baixarArquivo(relatorio(only).output("blob"), fileName(only.name));
         toast({ title: "PDF gerado", description: `${only.name}: confira a pasta de downloads.` });
         return;
       }
       const arquivos = list.map((person) => ({
         nome: fileName(person.name),
-        dados: new Uint8Array(buildPdf(person, r, scale).output("arraybuffer")),
+        dados: new Uint8Array(relatorio(person).output("arraybuffer")),
       }));
       const zip = zipSemCompressao(arquivos);
       baixarArquivo(new Blob([zip], { type: "application/zip" }), zipName(r.company?.name, r.survey?.wave_label));
@@ -355,118 +366,3 @@ function zipName(company?: string | null, wave?: string | null): string {
   return `360-${[company, wave].filter(Boolean).map((t) => slug(t!)).join("-") || "avaliacao"}.zip`;
 }
 
-/**
- * O PDF que vai para a pessoa avaliada.
- *
- * Sai sempre sem os nomes de quem escreveu, mesmo numa rodada identificada: a
- * coordenação precisa saber a origem para conduzir o processo, a pessoa
- * avaliada precisa do conteúdo. Misturar as duas coisas transformaria a
- * devolutiva num acerto de contas.
- */
-function buildPdf(
-  person: Evaluatee,
-  r: ReturnType<typeof use360>,
-  scale: { min: number; max: number },
-): jsPDF {
-  const doc = new jsPDF({ unit: "pt", format: "a4" });
-  const W = doc.internal.pageSize.getWidth();
-  const M = 56;
-  const maxW = W - M * 2;
-  let y = M;
-
-  const space = (n: number) => { y += n; };
-  const page = (need = 60) => {
-    if (y + need > doc.internal.pageSize.getHeight() - M) { doc.addPage(); y = M; }
-  };
-
-  const text = (str: string, size: number, style: "normal" | "bold" = "normal", color = "#16161A") => {
-    doc.setFont("helvetica", style);
-    doc.setFontSize(size);
-    doc.setTextColor(color);
-    const lines = doc.splitTextToSize(str, maxW) as string[];
-    for (const line of lines) {
-      page(size + 6);
-      doc.text(line, M, y);
-      y += size + 4;
-    }
-  };
-
-  // Capa
-  text(r.company?.name ?? "", 10, "normal", "#6B7280");
-  space(2);
-  text(r.survey?.title ?? "Avaliação 360", 20, "bold");
-  space(6);
-  text(person.name, 16, "bold");
-  if (person.role) text(person.role, 11, "normal", "#6B7280");
-  space(14);
-
-  // Números
-  doc.setDrawColor("#E5E7EB");
-  doc.setFillColor("#F6F7F9");
-  page(84);
-  doc.roundedRect(M, y, maxW, 70, 10, 10, "F");
-  const cellY = y + 26;
-  const col = maxW / 3;
-  doc.setFont("helvetica", "bold");
-  doc.setFontSize(20);
-  doc.setTextColor("#16161A");
-  doc.text(person.peerAvg?.toFixed(2) ?? "—", M + 18, cellY);
-  doc.text(person.selfRating != null ? String(person.selfRating) : "—", M + col + 18, cellY);
-  doc.text(person.gap != null ? `${person.gap > 0 ? "+" : ""}${person.gap.toFixed(2)}` : "—", M + col * 2 + 18, cellY);
-  doc.setFont("helvetica", "normal");
-  doc.setFontSize(9);
-  doc.setTextColor("#6B7280");
-  doc.text(`média dos pares (${person.peers} avaliações)`, M + 18, cellY + 16);
-  doc.text("autoavaliação", M + col + 18, cellY + 16);
-  doc.text("diferença", M + col * 2 + 18, cellY + 16);
-  y += 88;
-
-  text(`Escala de ${scale.min} a ${scale.max}. ${(r.survey?.scale_labels ?? []).join(" · ")}`, 8.5, "normal", "#9CA3AF");
-  space(12);
-
-  // Autoavaliação
-  if (person.selfTexts.length) {
-    page(70);
-    text("Autoavaliação", 13, "bold");
-    space(4);
-    for (const t of person.selfTexts) {
-      text(t.question, 9, "bold", "#6B7280");
-      space(1);
-      text(t.text, 10.5);
-      space(8);
-    }
-    space(6);
-  }
-
-  // Pares, agrupados por pergunta e sem assinatura
-  const grouped = new Map<string, string[]>();
-  for (const t of person.peerTexts) {
-    (grouped.get(t.question) ?? grouped.set(t.question, []).get(t.question)!).push(t.text);
-  }
-  for (const [question, texts] of grouped) {
-    page(70);
-    text(question, 11, "bold");
-    space(4);
-    texts.forEach((t, i) => {
-      text(`${i + 1}. ${t}`, 10.5);
-      space(6);
-    });
-    space(6);
-  }
-
-  // Rodapé em todas as páginas
-  const pages = doc.getNumberOfPages();
-  for (let i = 1; i <= pages; i++) {
-    doc.setPage(i);
-    doc.setFont("helvetica", "normal");
-    doc.setFontSize(8);
-    doc.setTextColor("#9CA3AF");
-    doc.text(
-      "As avaliações dos pares são apresentadas sem identificação de quem as escreveu.",
-      M, doc.internal.pageSize.getHeight() - 30,
-    );
-    doc.text(`${i}/${pages}`, W - M, doc.internal.pageSize.getHeight() - 30, { align: "right" });
-  }
-
-  return doc;
-}
